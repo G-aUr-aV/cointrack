@@ -1,5 +1,7 @@
 # CoinTrack
 
+[![CI](https://github.com/G-aUr-aV/cointrack/actions/workflows/ci.yml/badge.svg)](https://github.com/G-aUr-aV/cointrack/actions/workflows/ci.yml)
+
 A personal finance application with transaction search, budgets, accounts, goals, recurring entries, CSV import/export and payment-method suggestions. Uses React, TypeScript and a Node backend with optional MongoDB Atlas persistence.
 
 ## Run locally
