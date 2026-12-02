@@ -14,7 +14,6 @@ const userView=(u:{email:string;name:string})=>({email:u.email,name:u.name});
 export async function createApp(options:{uri?:string;dbName?:string;production?:boolean;origin?:string;staticDir?:string}={}){
  const app=express();app.disable('x-powered-by');
  app.use(helmet({contentSecurityPolicy:{directives:{defaultSrc:["'self'"],scriptSrc:["'self'"],styleSrc:["'self'","'unsafe-inline'",'https://fonts.googleapis.com'],fontSrc:["'self'",'https://fonts.gstatic.com'],imgSrc:["'self'",'data:'],connectSrc:["'self'"],objectSrc:["'none'"],upgradeInsecureRequests:options.production?[]:null}}}));
- app.use(express.json({limit:'2mb'}));app.use(cookieParser());
  let client:MongoClient|undefined;
  if(options.uri){client=new MongoClient(options.uri,{maxPoolSize:10,serverSelectionTimeoutMS:10000});await client.connect();await client.db(options.dbName||'cointrack').command({ping:1})}
  const db=client?.db(options.dbName||'cointrack');
@@ -22,10 +21,19 @@ export async function createApp(options:{uri?:string;dbName?:string;production?:
  const sessions=db?.collection<{_id:string;userId:string;expiresAt:Date}>('sessions');
  const ledgers=db?.collection<{_id:string;revision:number;data:Ledger}>('ledgers');
  if(db){await users!.createIndex({email:1},{unique:true});await sessions!.createIndex({expiresAt:1},{expireAfterSeconds:0});}
+ const apiLimiter = rateLimit({
+   windowMs: 60_000,
+   limit: 300,
+   standardHeaders: 'draft-8',
+   legacyHeaders: false,
+   message: {error:'Too many requests. Try again in a minute.'},
+ });
+ app.use('/api', apiLimiter);
  app.get('/api/health',async(_req,res)=>{try{if(db)await db.command({ping:1});res.json({ok:true,configured:!!db,storage:db?'mongodb-atlas':'unconfigured'})}catch{res.status(503).json({error:'Database unavailable',configured:true})}});
  app.use('/api',(_req,res,next)=>{res.set('Cache-Control','no-store');if(!db){res.status(503).json({error:'MongoDB Atlas is not configured. Set MONGODB_URI on the server.'});return}next()});
  // Reject cross-origin mutations even when a browser attaches a session cookie.
- app.use('/api',(req,res,next)=>{if(!['GET','HEAD','OPTIONS'].includes(req.method)){const origin=req.get('origin');const allowed=options.origin||`${req.protocol}://${req.get('host')}`;if((origin&&origin!==allowed)||req.get('sec-fetch-site')==='cross-site'){res.status(403).json({error:'Cross-origin request rejected'});return}if(!req.is('application/json')){res.status(415).json({error:'Use application/json'});return}}next()});
+ app.use('/api',(req,res,next)=>{if(!['GET','HEAD','OPTIONS'].includes(req.method)){const origin=req.get('origin');const allowed=options.origin||`${req.protocol}://${req.get('host')}`;if((origin&&origin!==allowed)||['cross-site','same-site'].includes(req.get('sec-fetch-site')||'')){res.status(403).json({error:'Cross-origin request rejected'});return}if(!req.is('application/json')){res.status(415).json({error:'Use application/json'});return}}next()});
+ app.use('/api', express.json({limit:'2mb'}), cookieParser());
  const authLimiter=rateLimit({windowMs:15*60*1000,limit:30,standardHeaders:'draft-8',legacyHeaders:false,message:{error:'Too many sign-in attempts. Try again in 15 minutes.'}});
  const cookieOptions={httpOnly:true,secure:!!options.production,sameSite:'lax' as const,path:'/'};
  async function session(res:express.Response,userId:string){const token=randomBytes(32).toString('hex');const expiresAt=new Date(Date.now()+30*86400000);await sessions!.insertOne({_id:hashToken(token),userId,expiresAt});res.cookie('ct_session',token,{...cookieOptions,expires:expiresAt})}
@@ -37,7 +45,17 @@ export async function createApp(options:{uri?:string;dbName?:string;production?:
  app.get('/api/ledger',async(_req,res)=>{const l=await ledgers!.findOne({_id:res.locals.userId});if(!l){res.status(404).json({error:'Workspace not found'});return}res.json({revision:l.revision,data:l.data})});
  app.put('/api/ledger',async(req,res)=>{const parsed=z.object({revision:z.number().int().min(0),data:ledgerSchema}).safeParse(req.body);if(!parsed.success){res.status(400).json({error:parsed.error.issues[0].message});return}const result=await ledgers!.updateOne({_id:res.locals.userId,revision:parsed.data.revision},{$set:{data:parsed.data.data},$inc:{revision:1}});if(!result.matchedCount){res.status(409).json({error:'Your workspace changed in another tab. Reload it before saving.'});return}res.json({revision:parsed.data.revision+1})});
  app.use('/api',(_req,res)=>res.status(404).json({error:'Endpoint not found'}));
- if(options.staticDir){app.use(express.static(options.staticDir,{index:'index.html'}));app.get('/{*path}',(_req,res)=>res.sendFile(options.staticDir+'/index.html'))}
+ if(options.staticDir) {
+   const staticDir = options.staticDir;
+   app.use(express.static(staticDir, {index:'index.html'}));
+   const pageLimiter = rateLimit({
+     windowMs: 60_000,
+     limit: 180,
+     standardHeaders: 'draft-8',
+     legacyHeaders: false,
+   });
+   app.get('/{*path}', pageLimiter, (_req, res) => res.sendFile(staticDir + '/index.html'));
+ }
  app.use((err:unknown,_req:express.Request,res:express.Response,_next:express.NextFunction)=>{const e=err as {status?:number;type?:string};if(e.type==='entity.too.large'){res.status(413).json({error:'Workspace exceeds the 2 MB request limit'});return}if(e.status===400){res.status(400).json({error:'Invalid JSON'});return}console.error('Request failed:',err instanceof Error?err.name:'UnknownError');res.status(500).json({error:'The request could not be completed. Please try again.'})});
  return{app,close:async()=>client?.close()};
 }
