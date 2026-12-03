@@ -11,8 +11,14 @@ const scrypt=promisify(scryptCallback);
 const hashToken=(token:string)=>createHash('sha256').update(token).digest('hex');
 const credentials=z.object({email:z.string().email().max(254).transform(v=>v.trim().toLowerCase()),password:z.string().min(12,'Use at least 12 characters').max(128),name:z.string().trim().min(1).max(60).optional()});
 const userView=(u:{email:string;name:string})=>({email:u.email,name:u.name});
-export async function createApp(options:{uri?:string;dbName?:string;production?:boolean;origin?:string;staticDir?:string}={}){
+export async function createApp(options:{uri?:string;dbName?:string;production?:boolean;origin?:string;staticDir?:string;trustLoopbackProxy?:boolean}={}){
  const app=express();app.disable('x-powered-by');
+ if (options.trustLoopbackProxy) {
+   if (!options.origin) throw new Error('A trusted proxy requires an explicit app origin');
+   // Trust the direct proxy socket only. Express stops at the nearest forwarded client.
+   app.set('trust proxy', (ip:string, hop:number) =>
+     hop === 0 && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(ip));
+ }
  app.use(helmet({contentSecurityPolicy:{directives:{defaultSrc:["'self'"],scriptSrc:["'self'"],styleSrc:["'self'","'unsafe-inline'",'https://fonts.googleapis.com'],fontSrc:["'self'",'https://fonts.gstatic.com'],imgSrc:["'self'",'data:'],connectSrc:["'self'"],objectSrc:["'none'"],upgradeInsecureRequests:options.production?[]:null}}}));
  let client:MongoClient|undefined;
  if(options.uri){client=new MongoClient(options.uri,{maxPoolSize:10,serverSelectionTimeoutMS:10000});await client.connect();await client.db(options.dbName||'cointrack').command({ping:1})}
@@ -21,8 +27,10 @@ export async function createApp(options:{uri?:string;dbName?:string;production?:
  const sessions=db?.collection<{_id:string;userId:string;expiresAt:Date}>('sessions');
  const ledgers=db?.collection<{_id:string;revision:number;data:Ledger}>('ledgers');
  if(db){await users!.createIndex({email:1},{unique:true});await sessions!.createIndex({expiresAt:1},{expireAfterSeconds:0});}
- // Keep limits keyed to the connection's IP, even if a proxy sends forwarding headers.
- const limiterValidation = {xForwardedForHeader:false, forwardedHeader:false};
+ // Without an opted-in proxy, rate limits use the socket address.
+ const limiterValidation = options.trustLoopbackProxy ? undefined : {
+   xForwardedForHeader:false, forwardedHeader:false,
+ };
  const apiLimiter = rateLimit({
    validate: limiterValidation,
    windowMs: 60_000,

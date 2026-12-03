@@ -40,3 +40,24 @@ test('validated query fields reject wrong scalar types and leave the ledger unch
   assert.equal(update.status, 400);
   assert.equal((await agent.get('/api/ledger')).body.revision, 0);
 });
+
+
+test('only the nearest forwarded client is trusted behind an opted-in loopback proxy', async () => {
+  const proxyService = await createApp({
+    uri:mongo.getUri(),dbName:'cointrack-test',origin,trustLoopbackProxy:true,
+  });
+  try {
+    const health = async (forwardedFor:string) => {
+      const response = await request(proxyService.app).get('/api/health')
+        .set('X-Forwarded-For', forwardedFor);
+      assert.equal(response.status, 200);
+      return Number(/; r=(\d+)/.exec(response.headers.ratelimit)?.[1]);
+    };
+    const firstClient = '192.0.2.10';
+    assert.equal(await health('198.51.100.1, ' + firstClient), 299);
+    assert.equal(await health('198.51.100.2, ' + firstClient), 298);
+    assert.equal(await health('198.51.100.2, 192.0.2.11'), 299);
+  } finally {
+    await proxyService.close();
+  }
+});
