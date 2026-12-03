@@ -21,7 +21,10 @@ export async function createApp(options:{uri?:string;dbName?:string;production?:
  const sessions=db?.collection<{_id:string;userId:string;expiresAt:Date}>('sessions');
  const ledgers=db?.collection<{_id:string;revision:number;data:Ledger}>('ledgers');
  if(db){await users!.createIndex({email:1},{unique:true});await sessions!.createIndex({expiresAt:1},{expireAfterSeconds:0});}
+ // Keep limits keyed to the connection's IP, even if a proxy sends forwarding headers.
+ const limiterValidation = {xForwardedForHeader:false, forwardedHeader:false};
  const apiLimiter = rateLimit({
+   validate: limiterValidation,
    windowMs: 60_000,
    limit: 300,
    standardHeaders: 'draft-8',
@@ -31,10 +34,26 @@ export async function createApp(options:{uri?:string;dbName?:string;production?:
  app.use('/api', apiLimiter);
  app.get('/api/health',async(_req,res)=>{try{if(db)await db.command({ping:1});res.json({ok:true,configured:!!db,storage:db?'mongodb-atlas':'unconfigured'})}catch{res.status(503).json({error:'Database unavailable',configured:true})}});
  app.use('/api',(_req,res,next)=>{res.set('Cache-Control','no-store');if(!db){res.status(503).json({error:'MongoDB Atlas is not configured. Set MONGODB_URI on the server.'});return}next()});
- // Reject cross-origin mutations even when a browser attaches a session cookie.
- app.use('/api',(req,res,next)=>{if(!['GET','HEAD','OPTIONS'].includes(req.method)){const origin=req.get('origin');const allowed=options.origin||`${req.protocol}://${req.get('host')}`;if((origin&&origin!==allowed)||['cross-site','same-site'].includes(req.get('sec-fetch-site')||'')){res.status(403).json({error:'Cross-origin request rejected'});return}if(!req.is('application/json')){res.status(415).json({error:'Use application/json'});return}}next()});
+ // Browser mutations carry an Origin. Use the configured public origin behind HTTPS proxies.
+ app.use('/api', (req, res, next) => {
+   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+     next();
+     return;
+   }
+   const allowedOrigin = options.origin ?? `${req.protocol}://${req.get('host')}`;
+   const site = req.get('sec-fetch-site');
+   if (req.get('origin') !== allowedOrigin || (site && site !== 'same-origin')) {
+     res.status(403).json({error:'Cross-origin request rejected'});
+     return;
+   }
+   if (!req.is('application/json')) {
+     res.status(415).json({error:'Use application/json'});
+     return;
+   }
+   next();
+ });
  app.use('/api', express.json({limit:'2mb'}), cookieParser());
- const authLimiter=rateLimit({windowMs:15*60*1000,limit:30,standardHeaders:'draft-8',legacyHeaders:false,message:{error:'Too many sign-in attempts. Try again in 15 minutes.'}});
+ const authLimiter=rateLimit({validate:limiterValidation,windowMs:15*60*1000,limit:30,standardHeaders:'draft-8',legacyHeaders:false,message:{error:'Too many sign-in attempts. Try again in 15 minutes.'}});
  const cookieOptions={httpOnly:true,secure:!!options.production,sameSite:'lax' as const,path:'/'};
  async function session(res:express.Response,userId:string){const token=randomBytes(32).toString('hex');const expiresAt=new Date(Date.now()+30*86400000);await sessions!.insertOne({_id:hashToken(token),userId,expiresAt});res.cookie('ct_session',token,{...cookieOptions,expires:expiresAt})}
  app.post('/api/auth/register',authLimiter,async(req,res)=>{const parsed=credentials.safeParse(req.body);if(!parsed.success){res.status(400).json({error:parsed.error.issues[0].message});return}const {email,password,name}=parsed.data;const salt=randomBytes(16).toString('hex');const hash=(await scrypt(password,salt,64) as Buffer).toString('hex');const user={_id:randomBytes(16).toString('hex'),email,name:name||'Your workspace',salt,hash};try{await users!.insertOne(user)}catch(e){if((e as {code:number}).code===11000){res.status(409).json({error:'An account already exists with this email'});return}throw e}try{await ledgers!.insertOne({_id:user._id,revision:0,data:emptyLedger(user.name)})}catch(e){await users!.deleteOne({_id:user._id});throw e}await session(res,user._id);res.status(201).json({user:userView(user)})});
@@ -49,6 +68,7 @@ export async function createApp(options:{uri?:string;dbName?:string;production?:
    const staticDir = options.staticDir;
    app.use(express.static(staticDir, {index:'index.html'}));
    const pageLimiter = rateLimit({
+     validate: limiterValidation,
      windowMs: 60_000,
      limit: 180,
      standardHeaders: 'draft-8',
